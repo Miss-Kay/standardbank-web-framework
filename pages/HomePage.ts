@@ -1,4 +1,4 @@
-import { Page, expect } from '@playwright/test';
+import { Locator, Page, Request, Response, expect } from '@playwright/test';
 import { BasePage } from './BasePage';
 import { healing } from '../utils/selfHealing';
 import { site } from '../fixtures/siteProfile';
@@ -73,14 +73,83 @@ export class HomePage extends BasePage {
       return this.page;
     }
 
-    const [popup] = await Promise.all([
-      this.page.context().waitForEvent('page', { timeout: 45_000 }),
-      link.click(),
-    ]);
+    const popup = await this.clickIntoNewTab(segment, link);
     await popup.waitForLoadState('domcontentloaded');
     console.info(`[JOURNEY] "${segment}" opened in a new tab: ${popup.url()}`);
     await this.checkpointReached('01-segment-selected-new-tab');
     return popup;
+  }
+
+  /**
+   * Click a target="_blank" link and return the tab it opened — or fail
+   * with a message that says WHICH half of the journey broke.
+   *
+   * Playwright's 'page' event does not fire when a tab opens. It fires when
+   * the tab's first navigation COMMITS, which needs the destination server
+   * to answer. On 28 November 2026 wealthandinvestment.standardbank.com took
+   * 60 seconds to return a 504, so the tab opened at once and sat blank, and
+   * the old bare `waitForEvent('page', 45s)` timed out with "waiting for
+   * event 'page'". That reads as "the click did nothing" — a dead link, or a
+   * click swallowed before hydration — when the link and the click were
+   * both fine and the Wealth site was down.
+   *
+   * So the destination's requests and responses are watched alongside the
+   * wait, and a failure says which it was:
+   *   - no request ever left   → the click really did not open anything
+   *   - a request, no answer   → the destination is not responding
+   *   - an answer of 5xx       → the destination is up but erroring
+   * The wait is longer than the 60s a gateway takes to give up, so a 504
+   * arrives as a 504 rather than as a timeout.
+   */
+  private async clickIntoNewTab(segment: string, link: Locator): Promise<Page> {
+    const href = (await link.getAttribute('href')) ?? '';
+    const destination = new URL(href, this.page.url());
+    const isDestination = (url: string) => {
+      try {
+        const u = new URL(url);
+        return u.host === destination.host && u.pathname === destination.pathname;
+      } catch {
+        return false;
+      }
+    };
+
+    const context = this.page.context();
+    let requested = false;
+    let status: number | null = null;
+    let failure: string | null = null;
+    const onRequest = (r: Request) => { if (isDestination(r.url())) requested = true; };
+    const onResponse = (r: Response) => { if (isDestination(r.url())) status = r.status(); };
+    const onFailed = (r: Request) => { if (isDestination(r.url())) failure = r.failure()?.errorText ?? 'failed'; };
+    context.on('request', onRequest);
+    context.on('response', onResponse);
+    context.on('requestfailed', onFailed);
+
+    try {
+      const [popup] = await Promise.all([
+        context.waitForEvent('page', { timeout: 75_000 }),
+        link.click(),
+      ]);
+      if (status !== null && status >= 500) {
+        throw new Error(
+          `"${segment}" opened ${destination.href} in a new tab, and that server answered `
+            + `HTTP ${status}. The link and the click are fine — the destination site is down.`,
+        );
+      }
+      return popup;
+    } catch (error) {
+      if (!(error instanceof Error) || !/Timeout/i.test(error.message)) throw error;
+      const why = !requested
+        ? 'no request for it ever left the browser — the click did not open a tab'
+        : failure
+          ? `the request failed (${failure}) — the destination is unreachable`
+          : 'the tab opened and requested it, but the server never answered within 75s '
+            + '— the destination site is down, not the link';
+      throw new Error(`"${segment}" → ${destination.href}: ${why}.`);
+    } finally {
+      context.off('request', onRequest);
+      context.off('response', onResponse);
+      context.off('requestfailed', onFailed);
+    }
   }
 
   /**
